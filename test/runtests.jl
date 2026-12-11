@@ -3,6 +3,7 @@ const MS = MixedSubdivisions
 import MultivariatePolynomials
 const MP = MultivariatePolynomials
 import PolynomialTestSystems: equations, cyclic, ipp2, cyclooctane
+using Random
 using Test
 
 @testset "MixedSubdivisions" begin
@@ -135,9 +136,12 @@ using Test
         @test sum(volume, cells) == 56
         @test all(is_fine, cells)
 
-        # a lifting value whose negation overflows Int32
+        # typemin(Int32) and 64-bit liftings work in Int64; typemin(Int64) overflows on negation
         A = [[0 0 1 1; 0 2 0 1], [0 0 1 2; 0 1 1 0]]
-        @test_throws OverflowError mixed_cells(A, [[0, 0, 0, typemin(Int32)], [0, 3, 4, 8]])
+        @test sum(volume, mixed_cells(A, [[0, 0, 0, typemin(Int32)], [0, 3, 4, 8]])) == 4
+        lift64 = [Int64[0, 0, 0, Int64(2)^40], Int64[0, 3 * Int64(2)^35, 4 * Int64(2)^35, 8 * Int64(2)^35]]
+        @test sum(volume, mixed_cells(A, lift64)) == 4
+        @test_throws OverflowError mixed_cells(A, [Int64[0, 0, 0, typemin(Int64)], Int64[0, 3, 4, 8]])
     end
 
     @testset "Fine refinement" begin
@@ -173,6 +177,36 @@ using Test
             @test sort(key.(mixed_cells(A, lifting))) == sort(key.(cells))
             @test fine_refinement(A, w, tied_first; max_tries = 1, threads = threads) === nothing
         end
+
+        # M * w + r exceeding Int32 widens cleanly to Vector{Vector{Int64}} and round-trips
+        w_big = map(Ai -> Int64[k == 1 ? Int64(0) : Int64(10)^10 * k for k = 1:size(Ai, 2)], A)
+        cells64, lift64 = fine_refinement(A, w_big; rng = MersenneTwister(42))
+        @test lift64 isa Vector{Vector{Int64}}
+        @test maximum(l -> maximum(abs, l), lift64) > Int64(typemax(Int32))
+        @test sum(volume, cells64) == 924
+        @test sort(key.(mixed_cells(A, lift64))) == sort(key.(cells64))
+
+        # Seeded rng reproducibility
+        w_ties = map(Ai -> Int[mod(k, 3) - 1 for k = 1:size(Ai, 2)], A)
+        c_rng1, l_rng1 = fine_refinement(A, w_ties; rng = MersenneTwister(2026))
+        c_rng2, l_rng2 = fine_refinement(A, w_ties; rng = MersenneTwister(2026))
+        @test l_rng1 == l_rng2
+        @test key.(c_rng1) == key.(c_rng2)
+
+        # balance = true lowers spiked non-vertex columns while preserving the exact subdivision
+        A_int = [
+            [0 3 0 1; 0 0 3 1], # (1, 1) is strictly interior to conv{(0,0),(3,0),(0,3)}
+            [0 2 0 1; 0 0 2 1], # (1, 1) lies on hypotenuse
+        ]
+        w_spike = [Int64[0, 0, 0, Int64(10)^12], Int64[0, 0, 0, Int64(10)^12]]
+        cells_unbal, lift_unbal = fine_refinement(A_int, w_spike; rng = MersenneTwister(7), balance = false)
+        cells_bal, lift_bal = fine_refinement(A_int, w_spike; rng = MersenneTwister(7), balance = true)
+        @test lift_unbal isa Vector{Vector{Int64}}
+        @test lift_bal isa Vector{Vector{Int32}}
+        @test lift_bal[1][4] < 100_000
+        @test sum(volume, cells_bal) == 6
+        @test sort(key.(cells_bal)) == sort(key.(cells_unbal))
+        @test sort(key.(mixed_cells(A_int, lift_bal))) == sort(key.(cells_bal))
     end
 
     @testset "Fine mixed cells" begin
@@ -182,6 +216,24 @@ using Test
         @test lift isa Vector{Vector{Int32}}
 
         @test isnothing(fine_mixed_cells(f, max_tries = 0))
+
+        # Deterministic rng, 1-arg deprecated sampler, and non-swallowing error propagation
+        c1, l1 = fine_mixed_cells(f; rng = MersenneTwister(99), show_progress = false)
+        c2, l2 = fine_mixed_cells(f; rng = MersenneTwister(99), show_progress = false)
+        @test l1 == l2
+        @test indices.(c1) == indices.(c2)
+        c_gauss, l_gauss = fine_mixed_cells(f, MS.gaussian_lifting_sampler;
+            rng = MersenneTwister(99), show_progress = false, balance = true)
+        @test sum(volume, c_gauss) == 924
+        @test sort(indices.(mixed_cells(support(f), l_gauss))) == sort(indices.(c_gauss))
+
+        rng_1arg = MersenneTwister(5)
+        one_arg_sampler(n) = MS.uniform_lifting_sampler(rng_1arg, n, 1)
+        c_dep, _ = fine_mixed_cells(f, one_arg_sampler; show_progress = false)
+        @test sum(volume, c_dep) == 924
+
+        bad_sampler(n, attempt) = throw(DomainError(attempt, "sampler bug"))
+        @test_throws DomainError fine_mixed_cells(f, bad_sampler; show_progress = false)
     end
 
     @testset "Overflow error messages" begin
