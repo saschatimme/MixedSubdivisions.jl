@@ -199,21 +199,23 @@ using Test
             [0 2 0 1; 0 0 2 1], # (1, 1) lies on hypotenuse
         ]
         w_spike = [Int64[0, 0, 0, Int64(10)^12], Int64[0, 0, 0, Int64(10)^12]]
-        cells_unbal, lift_unbal = fine_refinement(A_int, w_spike; rng = MersenneTwister(7), balance = false)
-        cells_bal, lift_bal = fine_refinement(A_int, w_spike; rng = MersenneTwister(7), balance = true)
+        cells_unbal, lift_unbal = @inferred Nothing fine_refinement(A_int, w_spike; rng = MersenneTwister(7), balance = false)
+        cells_bal, lift_bal = @inferred Nothing fine_refinement(A_int, w_spike; rng = MersenneTwister(7), balance = true)
         @test lift_unbal isa Vector{Vector{Int64}}
-        @test lift_bal isa Vector{Vector{Int32}}
+        @test lift_bal isa Vector{Vector{Int64}}
         @test lift_bal[1][4] < 100_000
         @test sum(volume, cells_bal) == 6
         @test sort(key.(cells_bal)) == sort(key.(cells_unbal))
         @test sort(key.(mixed_cells(A_int, lift_bal))) == sort(key.(cells_bal))
+        @test (@inferred mixed_volume(A_int; show_progress = false)) == 6
+        @test length(@inferred mixed_cells(A_int, lift_bal)) == length(cells_bal)
     end
 
     @testset "Fine mixed cells" begin
         f = equations(cyclic(7))
-        cells, lift = fine_mixed_cells(f)
+        cells, lift = @inferred Nothing fine_mixed_cells(f)
         @test sum(c -> c.volume, cells) == 924
-        @test lift isa Vector{Vector{Int32}}
+        @test lift isa Vector{Vector{Int64}}
 
         @test isnothing(fine_mixed_cells(f, max_tries = 0))
 

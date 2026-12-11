@@ -1770,15 +1770,13 @@ function mixed_volume(args...; show_progress = true, threads::Bool = false, kwar
         T = traverser(args...; kwargs...)
         mv = 0
         complete = next_cell!(T)
-        if show_progress
-            p = ProgressMeter.ProgressUnknown(desc="Mixed volume: ")
-        end
+        p = show_progress ? ProgressMeter.ProgressUnknown(desc="Mixed volume: ") : nothing
         while !complete
-            mv += mixed_cell(T).volume
-            show_progress && ProgressMeter.update!(p, mv)
+            mv += Int(mixed_cell(T).volume)
+            p !== nothing && ProgressMeter.update!(p, mv)
             complete = next_cell!(T)
         end
-        show_progress && ProgressMeter.finish!(p)
+        p !== nothing && ProgressMeter.finish!(p)
         mv
     catch e
         if e isa InexactError || e isa OverflowError
@@ -1794,16 +1792,16 @@ end
 #################
 
 """
-    parallel_traverse(emit, init, finish, ntasks; delay = 5e-4)
+    parallel_traverse(emit, init, finish, ntasks, ::Type{R} = Any; delay = 5e-4)
 
 Traverses all mixed cells of a regeneration homotopy on up to `ntasks` tasks.
 `init()` returns a `RegenerationTraverser` `T` and a state, `emit(state, T)` is called for
-each cell of `T` and the results of `finish(state)` of all tasks are returned.
+each cell of `T` and the results of `finish(state)` (of type `R`) of all tasks are returned.
 
 The calling task starts alone. The other tasks join after `delay` seconds, since small
 problems do not benefit from them. A task hands over a subtree whenever another task is idle.
 """
-function parallel_traverse(emit, init, finish, ntasks::Integer; delay = 5e-4)
+function parallel_traverse(emit::E, init::I, finish::F, ntasks::Integer, ::Type{R} = Any; delay = 5e-4) where {E,I,F,R}
     work = SharedWork()
     work.active[] = 1 # the whole tree
     helpers = map(2:ntasks) do _
@@ -1816,14 +1814,15 @@ function parallel_traverse(emit, init, finish, ntasks::Integer; delay = 5e-4)
             work_loop!(emit, init, finish, work, nothing)
         end
     end
-    results = []
+    results = R[]
     try
         T, state = init()
         while !work.failed[] && !next_cell!(T, 1, work)
             emit(state, T)
         end
         Threads.atomic_sub!(work.active, 1)
-        push!(results, work_loop!(emit, init, finish, work, (T, state)))
+        r0 = work_loop!(emit, init, finish, work, (T, state))
+        r0 === nothing || push!(results, r0::R)
     catch
         work.failed[] = true
         foreach(task -> try wait(task) catch end, helpers)
@@ -1835,7 +1834,7 @@ function parallel_traverse(emit, init, finish, ntasks::Integer; delay = 5e-4)
         catch e
             e isa TaskFailedException ? throw(e.task.exception) : rethrow()
         end
-        result === nothing || push!(results, result)
+        result === nothing || push!(results, result::R)
     end
     results
 end
@@ -1892,10 +1891,10 @@ function parallel_mixed_volume(
     As = normalize_supports(As)
     length(As) == size(As[1], 1) ||
         throw(ArgumentError("Number of supports and number of variables doesn't match."))
-    volumes = parallel_traverse(() -> (RegenerationTraverser(As), Ref(0)), mv -> mv[], ntasks) do mv, T
-        mv[] += mixed_cell(T).volume
+    volumes = parallel_traverse(() -> (RegenerationTraverser(As), Ref(0)), mv -> mv[], ntasks, Int) do mv, T
+        mv[] += Int(mixed_cell(T).volume)
     end
-    sum(volumes)
+    sum(volumes; init = 0)
 end
 
 function parallel_mixed_cells(
@@ -1903,18 +1902,20 @@ function parallel_mixed_cells(
     lifting::Vector{<:Vector};
     ntasks::Integer = Threads.nthreads(),
 )
+    S = convert(Vector{Matrix{Int32}}, support)
+    L = convert(Vector{Vector{Int64}}, lifting)
     function init()
-        iter = MixedCellIterator(support, lifting)
+        iter = MixedCellIterator(S, L)
         iter.start_traverser, (iter, MixedCell[])
     end
-    cells = parallel_traverse(init, last, ntasks) do (iter, cells), T
+    cells = parallel_traverse(init, last, ntasks, Vector{MixedCell}) do (iter, cells), T
         target = iter.target_traverser
         carry_over!(target, T)
         while !next_cell!(target)
             push!(cells, copy(fill_cell!(iter, mixed_cell(target))))
         end
     end
-    reduce(vcat, cells)
+    reduce(vcat, cells; init = MixedCell[])
 end
 
 """
@@ -2309,7 +2310,7 @@ function fine_mixed_cells(
 )
     fine_mixed_cells(support(f), lifting_sampler; kwargs...)
 end
-function _sample_lifting(lifting_sampler, rng::Random.AbstractRNG, nterms::Int, attempt::Int)
+@inline function _sample_lifting(lifting_sampler::F, rng::Random.AbstractRNG, nterms::Int, attempt::Int) where {F}
     if lifting_sampler === uniform_lifting_sampler || lifting_sampler === gaussian_lifting_sampler
         return lifting_sampler(rng, nterms, attempt)
     elseif applicable(lifting_sampler, rng, nterms, attempt)
@@ -2334,7 +2335,10 @@ function _tighten_nonvertices!(
 )
     isempty(cells) && return lifting
     n = length(support)
-    is_vertex = [falses(size(support[i], 2)) for i = 1:n]
+    is_vertex = Vector{BitVector}(undef, n)
+    for i = 1:n
+        is_vertex[i] = falses(size(support[i], 2))
+    end
     for cell in cells, i = 1:n
         aᵢ, bᵢ = cell.indices[i]
         is_vertex[i][aᵢ] = true
@@ -2342,18 +2346,30 @@ function _tighten_nonvertices!(
     end
     all(all, is_vertex) && return lifting
 
-    lb = [fill(typemin(Int128), size(support[i], 2)) for i = 1:n]
+    lb = Vector{Vector{Int128}}(undef, n)
+    for i = 1:n
+        lb[i] = fill(typemin(Int128), size(support[i], 2))
+    end
     u_i128 = zeros(Int128, n)
     V_big = Matrix{Rational{BigInt}}(undef, n, n)
     rhs_big = Vector{Rational{BigInt}}(undef, n)
 
     for cell in cells
         d_i128 = Int128(cell.volume)
+        d_f64 = Float64(d_i128)
+        fits_f64 = true
+        for j = 1:n
+            nj = cell.normal[j]
+            if !isfinite(nj) || abs(d_f64 * nj) >= maxintfloat(Float64)
+                fits_f64 = false
+                break
+            end
+        end
         exact_i128 = false
-        if all(j -> isfinite(cell.normal[j]) && abs(Float64(d_i128) * cell.normal[j]) < maxintfloat(Float64), 1:n)
+        if fits_f64
             ok = true
             for j = 1:n
-                u_i128[j] = round(Int128, Float64(d_i128) * cell.normal[j])
+                u_i128[j] = round(Int128, d_f64 * cell.normal[j])
             end
             for i = 1:n
                 aᵢ, bᵢ = cell.indices[i]
@@ -2473,8 +2489,14 @@ function _update_nonvertex_lb_bigint!(
         rhs_big[i] = Rational{BigInt}(BigInt(lifting[i][bᵢ]) - BigInt(lifting[i][aᵢ]))
     end
     γ_rat = V_big \ rhs_big
-    d = foldl(lcm, (denominator(g) for g in γ_rat); init = BigInt(1))
-    u = BigInt[numerator(γ_rat[j]) * div(d, denominator(γ_rat[j])) for j = 1:n]
+    d = BigInt(1)
+    for j = 1:n
+        d = lcm(d, denominator(γ_rat[j]))
+    end
+    u = Vector{BigInt}(undef, n)
+    for j = 1:n
+        u[j] = numerator(γ_rat[j]) * div(d, denominator(γ_rat[j]))
+    end
 
     B = Vector{BigInt}(undef, n)
     δ_min = BigInt(0)
@@ -2526,28 +2548,32 @@ end
 
 function fine_mixed_cells(
     support::Vector{<:Matrix},
-    lifting_sampler = uniform_lifting_sampler;
+    lifting_sampler::F = uniform_lifting_sampler;
     show_progress = true,
     max_tries = 10,
     threads::Bool = false,
     rng::Random.AbstractRNG = Random.default_rng(),
     balance::Bool = false,
-)
-    if show_progress
-        p = ProgressMeter.ProgressUnknown(dt=0.25, desc="Computing mixed cells...")
-    else
-        p = nothing
-    end
-
-    S = balance ? convert(Vector{Matrix{Int32}}, support) : nothing
+) where {F}
+    p = show_progress ? ProgressMeter.ProgressUnknown(dt=0.25, desc="Computing mixed cells...") : nothing
+    S = convert(Vector{Matrix{Int32}}, support)
+    n = length(S)
     try
-        ntries = 0
-        lifting = nothing
-        while ntries < max_tries
-            ntries += 1
-            lifting = map(A -> convert(Vector{Int32}, _sample_lifting(lifting_sampler, rng, size(A, 2), ntries)), support)
+        for ntries = 1:max_tries
+            lifting = Vector{Vector{Int64}}(undef, n)
+            for i = 1:n
+                sᵢ = _sample_lifting(lifting_sampler, rng, size(S[i], 2), ntries)
+                mᵢ = length(sᵢ)
+                lᵢ = Vector{Int64}(undef, mᵢ)
+                @inbounds for k = 1:mᵢ
+                    x = Int128(sᵢ[k])
+                    abs(x) ≤ Int128(typemax(Int64)) || throw(OverflowError("Lifting exceeds Int64."))
+                    lᵢ[k] = Int64(x)
+                end
+                lifting[i] = lᵢ
+            end
             if threads
-                cells = parallel_mixed_cells(support, lifting)
+                cells = parallel_mixed_cells(S, lifting)
                 all_valid = all(is_fine, cells)
                 mv = sum(volume, cells; init = 0)
             else
@@ -2555,7 +2581,7 @@ function fine_mixed_cells(
                 cells = MixedCell[]
                 ncells = 0
                 mv = 0
-                for cell in MixedCellIterator(support, lifting)
+                for cell in MixedCellIterator(S, lifting)
                     if !is_fine(cell)
                         all_valid = false
                         break
@@ -2574,9 +2600,14 @@ function fine_mixed_cells(
                     showvalues = ((:mixed_volume, mv),),
                 )
                 if balance && !isempty(cells)
-                    raw = map(l -> Int128.(l), lifting)
-                    _tighten_nonvertices!(raw, S::Vector{Matrix{Int32}}, cells)
-                    lifting = map(l -> Int32.(l), raw)
+                    raw = Vector{Vector{Int128}}(undef, n)
+                    for i = 1:n
+                        raw[i] = Int128.(lifting[i])
+                    end
+                    _tighten_nonvertices!(raw, S, cells)
+                    for i = 1:n
+                        lifting[i] .= Int64.(raw[i])
+                    end
                 end
                 return cells, lifting
             end
@@ -2596,16 +2627,15 @@ end
     fine_refinement(support::Vector{<:Matrix}, w::Vector{<:Vector}, lifting_sampler = uniform_lifting_sampler; max_tries = 10, threads = false, rng = Random.default_rng(), balance = false)
 
 Compute a fine mixed subdivision refining the one induced by the lifting `w`, together with
-a lifting inducing it. The lifting is `M * w + r` for a random `r`, drawn as in
-[`fine_mixed_cells`](@ref) using `rng`, and the smallest integer `M` for which this lifting
-induces exactly the computed cells. Every cell of `w` which is already fine is also a cell of
-the refinement; only where `w` has ties the cells are refined.
+a lifting (`Vector{Vector{Int64}}`) inducing it. The lifting is `M * w + r` for a random `r`,
+drawn as in [`fine_mixed_cells`](@ref) using `rng`, and the smallest integer `M` for which this
+lifting induces exactly the computed cells. Every cell of `w` which is already fine is also a
+cell of the refinement; only where `w` has ties the cells are refined.
 
 With `balance = true`, any support column that never appears as a vertex of the refined mixed
 cells is lowered to the smallest integer height preserving each cell's minimum active-vertex gap.
 
-Returns the `Vector` of mixed cells and the lifting (`Vector{Vector{Int32}}` when it fits in
-`Int32`, or `Vector{Vector{Int64}}` when `M * w + r` requires 64-bit integers), or `nothing` if
+Returns the `Vector{MixedCell}` and `Vector{Vector{Int64}}` lifting, or `nothing` if
 `max_tries` many samples of `r` had ties themselves. Throws an `OverflowError` if the lifting
 exceeds `Int64`.
 
@@ -2618,24 +2648,37 @@ end
 function fine_refinement(
     support::Vector{<:Matrix},
     w::Vector{<:Vector},
-    lifting_sampler = uniform_lifting_sampler;
+    lifting_sampler::F = uniform_lifting_sampler;
     max_tries = 10,
     threads::Bool = false,
     rng::Random.AbstractRNG = Random.default_rng(),
     balance::Bool = false,
-)
+) where {F}
     S = convert(Vector{Matrix{Int32}}, support)
     try
         W = convert(Vector{Vector{Int64}}, w)
         n = length(S)
         D = zeros(Float64, n, n)
         b = zeros(Float64, n)
+        r = Vector{Vector{Int64}}(undef, n)
+        raw_lifting = Vector{Vector{Int128}}(undef, n)
         for attempt = 1:max_tries
-            r = map(A -> Vector{Int64}(_sample_lifting(lifting_sampler, rng, size(A, 2), attempt)), S)
+            for i = 1:n
+                r[i] = convert(Vector{Int64}, _sample_lifting(lifting_sampler, rng, size(S[i], 2), attempt))
+            end
             res = refine_traverse(S, W, r; threads = threads)
             res === nothing && continue
             raw_cells, M = res
-            raw_lifting = map((wᵢ, rᵢ) -> M .* Int128.(wᵢ) .+ Int128.(rᵢ), W, r)
+            for i = 1:n
+                wᵢ = W[i]
+                rᵢ = r[i]
+                mᵢ = length(wᵢ)
+                rawᵢ = Vector{Int128}(undef, mᵢ)
+                @inbounds for k = 1:mᵢ
+                    rawᵢ[k] = M * Int128(wᵢ[k]) + Int128(rᵢ[k])
+                end
+                raw_lifting[i] = rawᵢ
+            end
             cells = Vector{MixedCell}(undef, length(raw_cells))
             for (idx, (inds, vol)) in enumerate(raw_cells)
                 c = MixedCell(n)
@@ -2647,17 +2690,17 @@ function fine_refinement(
             if balance && !isempty(cells)
                 _tighten_nonvertices!(raw_lifting, S, cells)
             end
-            max_abs = zero(Int128)
-            for l in raw_lifting, x in l
-                ax = abs(x)
-                ax > max_abs && (max_abs = ax)
-            end
-            lifting = if max_abs ≤ Int128(typemax(Int32))
-                map(l -> Int32.(l), raw_lifting)
-            elseif max_abs ≤ Int128(typemax(Int64))
-                map(l -> Int64.(l), raw_lifting)
-            else
-                throw(OverflowError("Lifting exceeds Int64."))
+            lifting = Vector{Vector{Int64}}(undef, n)
+            for i = 1:n
+                rawᵢ = raw_lifting[i]
+                mᵢ = length(rawᵢ)
+                lᵢ = Vector{Int64}(undef, mᵢ)
+                @inbounds for k = 1:mᵢ
+                    x = rawᵢ[k]
+                    abs(x) ≤ Int128(typemax(Int64)) || throw(OverflowError("Lifting exceeds Int64."))
+                    lᵢ[k] = Int64(x)
+                end
+                lifting[i] = lᵢ
             end
             return cells, lifting
         end
@@ -2704,8 +2747,13 @@ end
 
 # Traverses the cells of `w` refined by `r`. Returns the indices and volumes of the cells
 # and the smallest M such that M * w + r induces them, or nothing if r has a tie.
-function refine_traverse(S, w, r; threads::Bool = false)
-    τ_r = -reduce(vcat, r)
+function refine_traverse(S, w, r::Vector{Vector{Int64}}; threads::Bool = false)
+    τ_r = Vector{Int64}(undef, sum(length, r; init = 0))
+    k = 0
+    @inbounds for rᵢ in r, x in rᵢ
+        k += 1
+        τ_r[k] = Int64(-Int128(x))
+    end
     ord = RefinedTarget(τ_r)
     try
         if threads
@@ -2715,10 +2763,16 @@ function refine_traverse(S, w, r; threads::Bool = false)
                 local start, target = iterator_traversers(S, w, ord)
                 start, (target, RefinementState())
             end
-            states = parallel_traverse(init, last, Threads.nthreads()) do (target, state), T
+            states = parallel_traverse(init, last, Threads.nthreads(), RefinementState) do (target, state), T
                 collect_refined!(state, target, T, τ_r)
             end
-            reduce(vcat, [s.cells for s in states]), maximum(s -> s.M, states)
+            out = Tuple{Vector{NTuple{2,Int}},Int}[]
+            M_max = one(Int128)
+            for s in states
+                append!(out, s.cells)
+                s.M > M_max && (M_max = s.M)
+            end
+            out, M_max
         else
             start, target = iterator_traversers(S, w, ord)
             state = RefinementState()
@@ -2733,12 +2787,12 @@ function refine_traverse(S, w, r; threads::Bool = false)
 end
 
 uniform_lifting_sampler(rng::Random.AbstractRNG, nterms::Integer, attempt::Integer = 1) =
-    rand(rng, Int32(-2^(10+attempt)):Int32(2^(10+attempt)), nterms)
+    rand(rng, (-Int64(2)^(10+attempt)):(Int64(2)^(10+attempt)), nterms)
 uniform_lifting_sampler(nterms::Integer, attempt::Integer = 1) =
     uniform_lifting_sampler(Random.default_rng(), nterms, attempt)
 
 function gaussian_lifting_sampler(rng::Random.AbstractRNG, nterms::Integer, attempt::Integer = 1)
-    round.(Int32, randn(rng, nterms) .* 2^(11+attempt))
+    round.(Int64, randn(rng, nterms) .* 2.0^(11+attempt))
 end
 gaussian_lifting_sampler(nterms::Integer, attempt::Integer = 1) =
     gaussian_lifting_sampler(Random.default_rng(), nterms, attempt)
