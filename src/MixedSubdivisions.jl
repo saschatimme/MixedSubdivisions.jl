@@ -2293,16 +2293,18 @@ end
 
 
 """
-    fine_mixed_cells(f::Vector{<:MP.AbstractPolynomialLike}; show_progress=true, max_tries = 10, threads = false)
-    fine_mixed_cells(support::Vector{<:Matrix}; show_progress=true, max_tries = 10, threads = false)
+    fine_mixed_cells(f::Vector{<:MP.AbstractPolynomialLike}, lifting_sampler = uniform_lifting_sampler; show_progress = true, max_tries = 10, threads = false, rng = Random.default_rng(), balance = false)
+    fine_mixed_cells(support::Vector{<:Matrix}, lifting_sampler = uniform_lifting_sampler; show_progress = true, max_tries = 10, threads = false, rng = Random.default_rng(), balance = false)
 
-Compute all (fine) mixed cells of the given `support` induced
-by a generic lifting. This guarantees that all induced initial forms are binomials.
-If the chosen lifting is not generic, then the algorithm is restarted. This happens at most
-`max_tries` times many.
+Compute all (fine) mixed cells of the given `support` induced by a generic lifting.
+This guarantees that all induced initial forms are binomials.
+If the chosen lifting is not generic, then the algorithm is restarted using `rng`, at most
+`max_tries` times.
 With `threads = true` the mixed cells are computed in parallel, see [`mixed_cells`](@ref).
-Returns a `Vector` of all mixed cells and the corresponding lifting or `nothing` if the algorithm
-wasn't able to compute fine mixed cells. This can happen due to some current technical limitations.
+With `balance = true`, non-vertex support columns are lowered to the smallest integer height
+preserving each cell's minimum active-vertex gap.
+Returns `(cells::Vector{MixedCell}, lifting::Vector{Vector{Int64}})`, or `nothing` if no
+generic lifting was found within `max_tries` attempts.
 """
 function fine_mixed_cells(
     f::Vector{<:MP.AbstractPolynomialLike},
