@@ -209,6 +209,40 @@ using Test
         @test sort(key.(mixed_cells(A_int, lift_bal))) == sort(key.(cells_bal))
         @test (@inferred mixed_volume(A_int; show_progress = false)) == 6
         @test length(@inferred mixed_cells(A_int, lift_bal)) == length(cells_bal)
+
+        # Overflow / SingularException contract: return nothing consistently like fine_mixed_cells
+        # Construct a multiscale w where refine_traverse succeeds with large M, so M * w + r exceeds Int64
+        A_sq = [Int32[0 1 0 1; 0 0 1 1], Int32[0 1 0 1; 0 0 1 1]]
+        w_overflow = [Int64[0, 0, 0, 1], Int64[0, 0, 0, Int64(10)^18]]
+        overflow_r(rng, n, attempt) = Int64[rand(rng, -20:20), rand(rng, -20:20), rand(rng, -20:20), -1000]
+        r_check = [overflow_r(MersenneTwister(1), 4, 1), overflow_r(MersenneTwister(2), 4, 1)]
+        tr_res, tr_exc = MS.refine_traverse(A_sq, w_overflow, r_check)
+        @test !tr_exc && tr_res !== nothing && tr_res[2] > 100
+        for threads in (false, 2)
+            @test fine_refinement(A_sq, w_overflow, overflow_r; rng = MersenneTwister(1), threads = threads) === nothing
+        end
+        # Also test Int128 overflow in M * w + r and typemin(Int64) / >Int64 w inputs
+        w_typemin = [Int64[0, 0, 0, typemin(Int64)], Int64[0, 3, 4, 8]]
+        @test fine_refinement(A_int, w_typemin) === nothing
+        w_i128_ov = [Int128[0, 0, 0, Int128(typemax(Int64)) + 1], Int128[0, 1, 2, 3]]
+        @test fine_refinement(A_int, w_i128_ov) === nothing
+        singular_sampler(n, attempt) = throw(MS.LinearAlgebra.SingularException(1))
+        @test fine_refinement(A_int, w_spike, singular_sampler) === nothing
+        bad_ref_sampler(n, attempt) = throw(DomainError(attempt, "sampler bug"))
+        @test_throws DomainError fine_refinement(A_int, w_spike, bad_ref_sampler)
+
+        # show_progress accepted on fine_refinement
+        for show_progress in (false, true), threads in (false, 2)
+            c_sp, l_sp = @inferred Nothing fine_refinement(
+                A_int,
+                w_spike;
+                rng = MersenneTwister(7),
+                show_progress = show_progress,
+                threads = threads,
+            )
+            @test sum(volume, c_sp) == 6
+            @test all(is_fine, c_sp)
+        end
     end
 
     @testset "Fine mixed cells" begin
@@ -407,6 +441,119 @@ using Test
         cells, lift = fine_mixed_cells(f; threads = true, show_progress = false)
         @test sum(volume, cells) == 35940
         @test all(is_fine, cells)
+
+        # Integer thread counts
+        for nt in (1, 2, 4, Int32(2))
+            @test (@inferred mixed_volume(f; threads = nt, show_progress = false)) == 35940
+            @test (@inferred mixed_volume(support(f); threads = nt, show_progress = false)) == 35940
+            cells_nt = @inferred mixed_cells(A, lift; threads = nt)
+            @test sort(key.(cells_nt)) == sort(key.(mixed_cells(A, lift)))
+        end
+        @test (@inferred mixed_volume(f; threads = true)) == 35940
+        @test mixed_volume(equations(cyclic(5)); threads = 1, algorithm = :total_degree, show_progress = false) == 70
+        @test_throws ArgumentError mixed_volume(f; threads = 2, algorithm = :total_degree)
+        for bad_t in (0, -1)
+            @test_throws ArgumentError mixed_volume(f; threads = bad_t)
+            @test_throws ArgumentError mixed_cells(A, lift; threads = bad_t)
+            @test_throws ArgumentError fine_mixed_cells(f; threads = bad_t, show_progress = false)
+            @test_throws ArgumentError fine_refinement(A, lift; threads = bad_t)
+        end
+
+        f7 = equations(cyclic(7))
+        A7 = support(f7)
+        w7 = map(Ai -> rand(MersenneTwister(11), -1:1, size(Ai, 2)), A7)
+        for nt in (1, 2, 4)
+            c_fm, _ = @inferred Nothing fine_mixed_cells(A7; threads = nt, rng = MersenneTwister(3), show_progress = false)
+            @test sum(volume, c_fm) == 924
+            @test all(is_fine, c_fm)
+
+            c_fr, _ = @inferred Nothing fine_refinement(A7, w7; threads = nt, rng = MersenneTwister(3))
+            @test sum(volume, c_fr) == 924
+            @test all(is_fine, c_fr)
+        end
+
+        # Early abort on non-fine lifting in parallel fine_mixed_cells without breaking mixed_cells
+        zero_first(rng, n, attempt) = attempt == 1 ? zeros(Int64, n) : MS.uniform_lifting_sampler(rng, n, attempt)
+        for nt in (true, 2)
+            @test fine_mixed_cells(A7, zero_first; max_tries = 1, threads = nt, rng = MersenneTwister(13), show_progress = false) === nothing
+            c_retry, _ = fine_mixed_cells(A7, zero_first; max_tries = 3, threads = nt, rng = MersenneTwister(13), show_progress = false)
+            @test sum(volume, c_retry) == 924
+            @test all(is_fine, c_retry)
+        end
+        # mixed_cells still returns all cells for a non-generic (all-zero) lifting in parallel
+        w_zero = map(Ai -> zeros(Int64, size(Ai, 2)), A7)
+        @test sum(volume, mixed_cells(A7, w_zero; threads = 2)) == 924
+    end
+
+    @testset "max_volume early abort" begin
+        f7 = equations(cyclic(7))
+        A7 = support(f7) # MV = 924
+        w7 = map(Ai -> rand(MersenneTwister(19), -1:1, size(Ai, 2)), A7)
+
+        for threads in (false, true, 1, 2, 4)
+            # Exact boundary: MV == max_volume succeeds, MV - 1 aborts
+            @test (@inferred Nothing mixed_volume(A7; show_progress = false, threads = threads, max_volume = 924)) == 924
+            @test (@inferred Nothing mixed_volume(A7; show_progress = false, threads = threads, max_volume = 923)) === nothing
+            @test mixed_volume(A7; show_progress = false, threads = threads, max_volume = 0) === nothing
+            @test mixed_volume(A7; show_progress = false, threads = threads, max_volume = -1) === nothing
+            @test mixed_volume(A7; show_progress = false, threads = threads, max_volume = big(10)^30) == 924
+
+            res_fm_ok = @inferred Nothing fine_mixed_cells(A7; show_progress = false, threads = threads, rng = MersenneTwister(5), max_volume = 924)
+            @test res_fm_ok !== nothing && sum(volume, res_fm_ok[1]) == 924
+            @test (@inferred Nothing fine_mixed_cells(A7; show_progress = false, threads = threads, rng = MersenneTwister(5), max_volume = 923)) === nothing
+            @test fine_mixed_cells(A7; show_progress = false, threads = threads, rng = MersenneTwister(5), max_volume = 0) === nothing
+            @test fine_mixed_cells(A7; show_progress = false, threads = threads, rng = MersenneTwister(5), max_volume = -1) === nothing
+            res_fm_big = fine_mixed_cells(A7; show_progress = false, threads = threads, rng = MersenneTwister(5), max_volume = big(10)^30)
+            @test res_fm_big !== nothing && sum(volume, res_fm_big[1]) == 924
+
+            res_fr_ok = @inferred Nothing fine_refinement(A7, w7; threads = threads, rng = MersenneTwister(5), max_volume = 924)
+            @test res_fr_ok !== nothing && sum(volume, res_fr_ok[1]) == 924
+            @test (@inferred Nothing fine_refinement(A7, w7; threads = threads, rng = MersenneTwister(5), max_volume = 923)) === nothing
+            @test fine_refinement(A7, w7; threads = threads, rng = MersenneTwister(5), max_volume = 0) === nothing
+            @test fine_refinement(A7, w7; threads = threads, rng = MersenneTwister(5), max_volume = -1) === nothing
+            res_fr_big = fine_refinement(A7, w7; threads = threads, rng = MersenneTwister(5), max_volume = big(10)^30)
+            @test res_fr_big !== nothing && sum(volume, res_fr_big[1]) == 924
+        end
+
+        # Also works with :total_degree in mixed_volume
+        A5 = support(equations(cyclic(5))) # MV = 70
+        @test mixed_volume(A5; algorithm = :total_degree, show_progress = false, max_volume = 70) == 70
+        @test mixed_volume(A5; algorithm = :total_degree, show_progress = false, max_volume = 69) === nothing
+        @test mixed_volume(A5; algorithm = :total_degree, show_progress = false, max_volume = -1) === nothing
+
+        # Zero mixed volume edge case: max_volume = 0 succeeds, max_volume = -1 aborts
+        A_zero = [[0 1; 0 0], [0 1; 0 0]]
+        w_zero2 = [[0, 1], [0, 1]]
+        for threads in (false, 2)
+            @test mixed_volume(A_zero; show_progress = false, threads = threads, max_volume = 0) == 0
+            @test mixed_volume(A_zero; show_progress = false, threads = threads, max_volume = -1) === nothing
+            res_fm0 = fine_mixed_cells(A_zero; show_progress = false, threads = threads, max_volume = 0)
+            @test res_fm0 !== nothing && isempty(res_fm0[1])
+            @test fine_mixed_cells(A_zero; show_progress = false, threads = threads, max_volume = -1) === nothing
+            res_fr0 = fine_refinement(A_zero, w_zero2; threads = threads, max_volume = 0)
+            @test res_fr0 !== nothing && isempty(res_fr0[1])
+            @test fine_refinement(A_zero, w_zero2; threads = threads, max_volume = -1) === nothing
+        end
+
+        # Early abort on max_volume must NOT retry max_tries times
+        for threads in (false, 2)
+            attempts_fm = Ref(0)
+            counting_fm(rng, n, attempt) = (attempts_fm[] = max(attempts_fm[], attempt); MS.uniform_lifting_sampler(rng, n, attempt))
+            @test fine_mixed_cells(A7, counting_fm; show_progress = false, max_tries = 10, threads = threads, max_volume = 10) === nothing
+            @test attempts_fm[] == 1
+
+            attempts_fr = Ref(0)
+            counting_fr(rng, n, attempt) = (attempts_fr[] = max(attempts_fr[], attempt); MS.uniform_lifting_sampler(rng, n, attempt))
+            @test fine_refinement(A7, w7, counting_fr; max_tries = 10, threads = threads, max_volume = 10) === nothing
+            @test attempts_fr[] == 1
+        end
+
+        # Atomic volume cap helper overflow guard
+        tv = Threads.Atomic{Int}(typemax(Int) - 5)
+        @test MS._add_volume_exceeds!(tv, 10, typemax(Int))
+        @test tv[] == typemax(Int) - 5
+        @test !MS._add_volume_exceeds!(tv, 5, typemax(Int))
+        @test tv[] == typemax(Int)
     end
 
 

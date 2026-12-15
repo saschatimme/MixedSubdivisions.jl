@@ -1410,7 +1410,7 @@ struct SharedWork
     queued::Threads.Atomic{Int} # = length(cells)
     idle::Threads.Atomic{Int} # tasks waiting for work
     active::Threads.Atomic{Int} # queued cells and cells in progress
-    failed::Threads.Atomic{Bool} # a task threw an exception
+    failed::Threads.Atomic{Bool} # a task threw an exception or requested an early stop
 end
 SharedWork() = SharedWork(
     Tuple{MixedCellTable,Int}[],
@@ -1493,6 +1493,10 @@ function next_cell!(
     work::Union{Nothing,SharedWork} = nothing,
 )
     @inbounds while T.stage ≥ first_stage
+        if work !== nothing && work.failed[]
+            T.stage = first_stage
+            return true
+        end
         complete = next_cell!(T.traversers[T.stage])
         if complete
             T.stage -= 1
@@ -1510,7 +1514,7 @@ function next_cell!(
         end
 
         # Another task waits for work, hand over this subtree
-        if work !== nothing && work.idle[] > work.queued[]
+        if work !== nothing && !work.failed[] && work.idle[] > work.queued[]
             share!(work, copy(cell), T.stage)
             continue
         end
@@ -1751,8 +1755,8 @@ function support(
 end
 
 """
-    mixed_volume(F::Vector{<:MP.AbstractPolynomialLike}; show_progress=true, algorithm=:regeneration, threads=false)
-    mixed_volume(𝑨::Vector{<:Matrix}; show_progress=true, algorithm=:regeneration, threads=false)
+    mixed_volume(F::Vector{<:MP.AbstractPolynomialLike}; show_progress=true, algorithm=:regeneration, threads=false, max_volume=nothing)
+    mixed_volume(𝑨::Vector{<:Matrix}; show_progress=true, algorithm=:regeneration, threads=false, max_volume=nothing)
 
 Compute the mixed volume of the given polynomial system `F` resp. represented
 by the support `𝑨`.
@@ -1760,19 +1764,49 @@ There are two possible values for `algorithm`:
 * `:total_degree`: Use the total degree homotopy algorithm described in Section 7.1
 * `:regeneration`: Use the tropical regeneration algorithm described in Section 7.2
 
-With `threads = true` the mixed cells are computed in parallel on `Threads.nthreads()` threads.
-This is only supported for `algorithm = :regeneration` and shows no progress.
-It pays off for problems which take more than a few milliseconds.
+With `threads = true` the mixed cells are computed in parallel on `Threads.nthreads()`
+threads; passing a positive integer `threads = n` uses up to `n` tasks (`threads = 1`
+runs sequentially). Parallel traversal is only supported for `algorithm = :regeneration`
+and shows no progress. It pays off for problems which take more than a few milliseconds.
+
+If `max_volume` is set to an integer, traversal aborts early and returns `nothing` as soon
+as the accumulated mixed volume exceeds `max_volume`.
 """
-function mixed_volume(args...; show_progress = true, threads::Bool = false, kwargs...)
+function mixed_volume(
+    args...;
+    show_progress = true,
+    threads::Union{Bool,Integer} = false,
+    max_volume::Union{Nothing,Integer} = nothing,
+    kwargs...,
+)
     try
-        threads && return parallel_mixed_volume(args...; kwargs...)
+        if _use_threads(threads)
+            return parallel_mixed_volume(
+                args...;
+                ntasks = _ntasks(threads),
+                max_volume = max_volume,
+                kwargs...,
+            )
+        end
         T = traverser(args...; kwargs...)
+        if max_volume !== nothing && max_volume < 0
+            return nothing
+        end
+        cap = (max_volume === nothing || max_volume > typemax(Int)) ? nothing : Int(max_volume)
         mv = 0
         complete = next_cell!(T)
         p = show_progress ? ProgressMeter.ProgressUnknown(desc="Mixed volume: ") : nothing
         while !complete
-            mv += Int(mixed_cell(T).volume)
+            vol = Int(mixed_cell(T).volume)
+            if cap !== nothing
+                new_mv, ov = Base.Checked.add_with_overflow(mv, vol)
+                if ov || new_mv > cap
+                    return nothing
+                end
+                mv = new_mv
+            else
+                mv = Base.checked_add(mv, vol)
+            end
             p !== nothing && ProgressMeter.update!(p, mv)
             complete = next_cell!(T)
         end
@@ -1780,7 +1814,7 @@ function mixed_volume(args...; show_progress = true, threads::Bool = false, kwar
         mv
     catch e
         if e isa InexactError || e isa OverflowError
-            throw(OverflowError("Mixed volume cannot since an integer overflow occured."))
+            throw(OverflowError("Mixed volume cannot be computed since an integer overflow occurred."))
         else
             rethrow(e)
         end
@@ -1791,8 +1825,36 @@ end
 # Multithreading #
 #################
 
+@inline _use_threads(threads::Bool) = threads
+@inline function _use_threads(threads::Integer)
+    threads ≥ 1 || throw(ArgumentError("`threads` must be a `Bool` or an integer ≥ 1, got $threads."))
+    threads > 1
+end
+
+@inline _ntasks(threads::Bool) = threads ? Threads.nthreads() : 1
+@inline function _ntasks(threads::Integer)
+    threads ≥ 1 || throw(ArgumentError("`threads` must be a `Bool` or an integer ≥ 1, got $threads."))
+    Int(threads)
+end
+
+# Atomically adds `v` to `total_vol` unless the new sum would overflow `Int` or exceed `cap`.
+# Returns `true` if `cap` was exceeded, `false` otherwise.
+@inline function _add_volume_exceeds!(total_vol::Threads.Atomic{Int}, v::Int, cap::Int)
+    v > cap && return true
+    old = total_vol[]
+    while true
+        new, ov = Base.Checked.add_with_overflow(old, v)
+        if ov || new > cap
+            return true
+        end
+        prev = Threads.atomic_cas!(total_vol, old, new)
+        prev == old && return false
+        old = prev
+    end
+end
+
 """
-    parallel_traverse(emit, init, finish, ntasks, ::Type{R} = Any; delay = 5e-4)
+    parallel_traverse(emit, init, finish, ntasks, ::Type{R} = Any; delay = 5e-4, work = SharedWork())
 
 Traverses all mixed cells of a regeneration homotopy on up to `ntasks` tasks.
 `init()` returns a `RegenerationTraverser` `T` and a state, `emit(state, T)` is called for
@@ -1800,15 +1862,23 @@ each cell of `T` and the results of `finish(state)` (of type `R`) of all tasks a
 
 The calling task starts alone. The other tasks join after `delay` seconds, since small
 problems do not benefit from them. A task hands over a subtree whenever another task is idle.
+Setting `work.failed[] = true` stops all tasks cooperatively.
 """
-function parallel_traverse(emit::E, init::I, finish::F, ntasks::Integer, ::Type{R} = Any; delay = 5e-4) where {E,I,F,R}
-    work = SharedWork()
+function parallel_traverse(
+    emit::E,
+    init::I,
+    finish::F,
+    ntasks::Integer,
+    ::Type{R} = Any;
+    delay = 5e-4,
+    work::SharedWork = SharedWork(),
+) where {E,I,F,R}
     work.active[] = 1 # the whole tree
     helpers = map(2:ntasks) do _
         Threads.@spawn begin
             deadline = time() + delay
             while time() < deadline
-                work.active[] == 0 && return nothing
+                (work.active[] == 0 || work.failed[]) && return nothing
                 Libc.systemsleep(2e-5)
             end
             work_loop!(emit, init, finish, work, nothing)
@@ -1832,6 +1902,8 @@ function parallel_traverse(emit::E, init::I, finish::F, ntasks::Integer, ::Type{
         result = try
             fetch(task)
         catch e
+            work.failed[] = true
+            foreach(t -> try wait(t) catch end, helpers)
             e isa TaskFailedException ? throw(e.task.exception) : rethrow()
         end
         result === nothing || push!(results, result::R)
@@ -1881,20 +1953,96 @@ end
 function parallel_mixed_volume(F::Vector{<:MP.AbstractPolynomialLike}; kwargs...)
     parallel_mixed_volume(support(F); kwargs...)
 end
+function _parallel_mixed_volume_uncapped(As::Vector{<:Matrix}, ntasks::Integer)
+    volumes = parallel_traverse(() -> (RegenerationTraverser(As), Ref(0)), mv -> mv[], ntasks, Int) do mv, T
+        mv[] = Base.checked_add(mv[], Int(mixed_cell(T).volume))
+    end
+    mv = 0
+    for v in volumes
+        mv = Base.checked_add(mv, v)
+    end
+    mv
+end
+function _parallel_mixed_volume_capped(As::Vector{<:Matrix}, ntasks::Integer, cap::Int)
+    work = SharedWork()
+    total_vol = Threads.Atomic{Int}(0)
+    exceeded = Threads.Atomic{Bool}(false)
+    parallel_traverse(
+        () -> (RegenerationTraverser(As), nothing),
+        _ -> nothing,
+        ntasks,
+        Nothing;
+        work = work,
+    ) do _, T
+        vol = Int(mixed_cell(T).volume)
+        if _add_volume_exceeds!(total_vol, vol, cap)
+            exceeded[] = true
+            work.failed[] = true
+        end
+    end
+    exceeded[] ? nothing : total_vol[]
+end
 function parallel_mixed_volume(
     As::Vector{<:Matrix};
     algorithm = :regeneration,
     ntasks::Integer = Threads.nthreads(),
+    max_volume::Union{Nothing,Integer} = nothing,
 )
     algorithm == :regeneration ||
-        throw(ArgumentError("`threads = true` is only supported for `algorithm = :regeneration`."))
+        throw(ArgumentError("Parallel `mixed_volume` (`threads = true` or `threads > 1`) is only supported for `algorithm = :regeneration`."))
     As = normalize_supports(As)
     length(As) == size(As[1], 1) ||
         throw(ArgumentError("Number of supports and number of variables doesn't match."))
-    volumes = parallel_traverse(() -> (RegenerationTraverser(As), Ref(0)), mv -> mv[], ntasks, Int) do mv, T
-        mv[] += Int(mixed_cell(T).volume)
+    if max_volume === nothing
+        return _parallel_mixed_volume_uncapped(As, ntasks)
+    elseif max_volume < 0
+        return nothing
+    elseif max_volume > typemax(Int)
+        return _parallel_mixed_volume_uncapped(As, ntasks)
+    else
+        return _parallel_mixed_volume_capped(As, ntasks, Int(max_volume))
     end
-    sum(volumes; init = 0)
+end
+
+function _parallel_mixed_cells(
+    S::Vector{Matrix{Int32}},
+    L::Vector{Vector{Int64}},
+    ntasks::Integer,
+    require_fine::Bool,
+    cap::Union{Nothing,Int},
+)
+    work = SharedWork()
+    total_vol = cap === nothing ? nothing : Threads.Atomic{Int}(0)
+    volume_exceeded = Threads.Atomic{Bool}(false)
+    non_fine = Threads.Atomic{Bool}(false)
+    function init()
+        iter = MixedCellIterator(S, L)
+        iter.start_traverser, (iter, MixedCell[])
+    end
+    chunks = parallel_traverse(init, last, ntasks, Vector{MixedCell}; work = work) do (iter, cells), T
+        target = iter.target_traverser
+        carry_over!(target, T)
+        while !work.failed[] && !next_cell!(target)
+            mt = mixed_cell(target)
+            if cap !== nothing && _add_volume_exceeds!(total_vol, Int(mt.volume), cap)
+                volume_exceeded[] = true
+                work.failed[] = true
+                break
+            end
+            if require_fine && !is_fine(mt)
+                non_fine[] = true
+                work.failed[] = true
+                break
+            end
+            push!(cells, copy(fill_cell!(iter, mt)))
+        end
+    end
+    if volume_exceeded[]
+        return MixedCell[], false, true
+    elseif non_fine[]
+        return MixedCell[], false, false
+    end
+    return reduce(vcat, chunks; init = MixedCell[]), true, false
 end
 
 function parallel_mixed_cells(
@@ -1904,18 +2052,8 @@ function parallel_mixed_cells(
 )
     S = convert(Vector{Matrix{Int32}}, support)
     L = convert(Vector{Vector{Int64}}, lifting)
-    function init()
-        iter = MixedCellIterator(S, L)
-        iter.start_traverser, (iter, MixedCell[])
-    end
-    cells = parallel_traverse(init, last, ntasks, Vector{MixedCell}) do (iter, cells), T
-        target = iter.target_traverser
-        carry_over!(target, T)
-        while !next_cell!(target)
-            push!(cells, copy(fill_cell!(iter, mixed_cell(target))))
-        end
-    end
-    reduce(vcat, cells; init = MixedCell[])
+    cells, _, _ = _parallel_mixed_cells(S, L, ntasks, false, nothing)
+    cells
 end
 
 """
@@ -2264,15 +2402,22 @@ induced by a sligtly perturbated lifting are computed.
 The mixed cells are stored as a [`MixedCell`](@ref).
 
 With `threads = true` the mixed cells are computed in parallel on `Threads.nthreads()`
-threads. Then the order of the cells can differ between runs.
+threads; passing a positive integer `threads = n` uses up to `n` tasks (`threads = 1`
+runs sequentially). When running in parallel, the order of the cells can differ between runs.
 """
-function mixed_cells(support::Vector{<:Matrix}, lifting::Vector{<:Vector}; threads::Bool = false)
+function mixed_cells(
+    support::Vector{<:Matrix},
+    lifting::Vector{<:Vector};
+    threads::Union{Bool,Integer} = false,
+)
     try
-        threads && return parallel_mixed_cells(support, lifting)
+        if _use_threads(threads)
+            return parallel_mixed_cells(support, lifting; ntasks = _ntasks(threads))
+        end
         return collect(MixedCellIterator(support, lifting))
     catch e
         if e isa InexactError || e isa OverflowError
-            throw(OverflowError("Mixed cells cannot be computed for this lift since an integer overflow occured."))
+            throw(OverflowError("Mixed cells cannot be computed for this lift since an integer overflow occurred."))
         else
             rethrow(e)
         end
@@ -2293,18 +2438,23 @@ end
 
 
 """
-    fine_mixed_cells(f::Vector{<:MP.AbstractPolynomialLike}, lifting_sampler = uniform_lifting_sampler; show_progress = true, max_tries = 10, threads = false, rng = Random.default_rng(), balance = false)
-    fine_mixed_cells(support::Vector{<:Matrix}, lifting_sampler = uniform_lifting_sampler; show_progress = true, max_tries = 10, threads = false, rng = Random.default_rng(), balance = false)
+    fine_mixed_cells(f::Vector{<:MP.AbstractPolynomialLike}, lifting_sampler = uniform_lifting_sampler; show_progress = true, max_tries = 10, threads = false, rng = Random.default_rng(), balance = false, max_volume = nothing)
+    fine_mixed_cells(support::Vector{<:Matrix}, lifting_sampler = uniform_lifting_sampler; show_progress = true, max_tries = 10, threads = false, rng = Random.default_rng(), balance = false, max_volume = nothing)
 
 Compute all (fine) mixed cells of the given `support` induced by a generic lifting.
 This guarantees that all induced initial forms are binomials.
 If the chosen lifting is not generic, then the algorithm is restarted using `rng`, at most
 `max_tries` times.
-With `threads = true` the mixed cells are computed in parallel, see [`mixed_cells`](@ref).
+With `threads = true` the mixed cells are computed in parallel on `Threads.nthreads()`
+threads; passing a positive integer `threads = n` uses up to `n` tasks (`threads = 1`
+runs sequentially). See [`mixed_cells`](@ref).
 With `balance = true`, non-vertex support columns are lowered to the smallest integer height
 preserving each cell's minimum active-vertex gap.
+If `max_volume` is set to an integer, traversal aborts early and returns `nothing` as soon
+as the accumulated mixed volume exceeds `max_volume`.
 Returns `(cells::Vector{MixedCell}, lifting::Vector{Vector{Int64}})`, or `nothing` if no
-generic lifting was found within `max_tries` attempts.
+generic lifting was found within `max_tries` attempts (or if `max_volume` was exceeded or an
+overflow/singularity occurred).
 """
 function fine_mixed_cells(
     f::Vector{<:MP.AbstractPolynomialLike},
@@ -2553,13 +2703,22 @@ function fine_mixed_cells(
     lifting_sampler::F = uniform_lifting_sampler;
     show_progress = true,
     max_tries = 10,
-    threads::Bool = false,
+    threads::Union{Bool,Integer} = false,
     rng::Random.AbstractRNG = Random.default_rng(),
     balance::Bool = false,
+    max_volume::Union{Nothing,Integer} = nothing,
 ) where {F}
-    p = show_progress ? ProgressMeter.ProgressUnknown(dt=0.25, desc="Computing mixed cells...") : nothing
+    use_threads = _use_threads(threads)
+    ntasks = _ntasks(threads)
     S = convert(Vector{Matrix{Int32}}, support)
     n = length(S)
+    n == size(S[1], 1) ||
+        throw(ArgumentError("Number of supports and number of variables doesn't match."))
+    if max_volume !== nothing && max_volume < 0
+        return nothing
+    end
+    cap = (max_volume === nothing || max_volume > typemax(Int)) ? nothing : Int(max_volume)
+    p = show_progress ? ProgressMeter.ProgressUnknown(dt=0.25, desc="Computing mixed cells...") : nothing
     try
         for ntries = 1:max_tries
             lifting = Vector{Vector{Int64}}(undef, n)
@@ -2569,27 +2728,41 @@ function fine_mixed_cells(
                 lᵢ = Vector{Int64}(undef, mᵢ)
                 @inbounds for k = 1:mᵢ
                     x = Int128(sᵢ[k])
-                    abs(x) ≤ Int128(typemax(Int64)) || throw(OverflowError("Lifting exceeds Int64."))
+                    -Int128(typemax(Int64)) ≤ x ≤ Int128(typemax(Int64)) ||
+                        throw(OverflowError("Lifting exceeds Int64."))
                     lᵢ[k] = Int64(x)
                 end
                 lifting[i] = lᵢ
             end
-            if threads
-                cells = parallel_mixed_cells(S, lifting)
-                all_valid = all(is_fine, cells)
-                mv = sum(volume, cells; init = 0)
+            if use_threads
+                cells, all_valid, exceeded = _parallel_mixed_cells(S, lifting, ntasks, true, cap)
+                exceeded && return nothing
+                mv = 0
+                if all_valid
+                    for c in cells
+                        mv = Base.checked_add(mv, c.volume)
+                    end
+                end
             else
                 all_valid = true
                 cells = MixedCell[]
                 ncells = 0
                 mv = 0
                 for cell in MixedCellIterator(S, lifting)
+                    if cap !== nothing
+                        new_mv, ov = Base.Checked.add_with_overflow(mv, cell.volume)
+                        if ov || new_mv > cap
+                            return nothing
+                        end
+                        mv = new_mv
+                    else
+                        mv = Base.checked_add(mv, cell.volume)
+                    end
                     if !is_fine(cell)
                         all_valid = false
                         break
                     end
                     ncells += 1
-                    mv += cell.volume
                     push!(cells, cell)
                     if p !== nothing
                         ProgressMeter.update!(p, ncells; showvalues = ((:mixed_volume, mv),))
@@ -2608,7 +2781,14 @@ function fine_mixed_cells(
                     end
                     _tighten_nonvertices!(raw, S, cells)
                     for i = 1:n
-                        lifting[i] .= Int64.(raw[i])
+                        rawᵢ = raw[i]
+                        lᵢ = lifting[i]
+                        @inbounds for k in eachindex(rawᵢ)
+                            x = rawᵢ[k]
+                            -Int128(typemax(Int64)) ≤ x ≤ Int128(typemax(Int64)) ||
+                                throw(OverflowError("Lifting exceeds Int64."))
+                            lᵢ[k] = Int64(x)
+                        end
                     end
                 end
                 return cells, lifting
@@ -2625,8 +2805,8 @@ function fine_mixed_cells(
 end
 
 """
-    fine_refinement(f::Vector{<:MP.AbstractPolynomialLike}, w, lifting_sampler = uniform_lifting_sampler; max_tries = 10, threads = false, rng = Random.default_rng(), balance = false)
-    fine_refinement(support::Vector{<:Matrix}, w::Vector{<:Vector}, lifting_sampler = uniform_lifting_sampler; max_tries = 10, threads = false, rng = Random.default_rng(), balance = false)
+    fine_refinement(f::Vector{<:MP.AbstractPolynomialLike}, w, lifting_sampler = uniform_lifting_sampler; show_progress = false, max_tries = 10, threads = false, rng = Random.default_rng(), balance = false, max_volume = nothing)
+    fine_refinement(support::Vector{<:Matrix}, w::Vector{<:Vector}, lifting_sampler = uniform_lifting_sampler; show_progress = false, max_tries = 10, threads = false, rng = Random.default_rng(), balance = false, max_volume = nothing)
 
 Compute a fine mixed subdivision refining the one induced by the lifting `w`, together with
 a lifting (`Vector{Vector{Int64}}`) inducing it. The lifting is `M * w + r` for a random `r`,
@@ -2637,12 +2817,16 @@ cell of the refinement; only where `w` has ties the cells are refined.
 With `balance = true`, any support column that never appears as a vertex of the refined mixed
 cells is lowered to the smallest integer height preserving each cell's minimum active-vertex gap.
 
-Returns the `Vector{MixedCell}` and `Vector{Vector{Int64}}` lifting, or `nothing` if
-`max_tries` many samples of `r` had ties themselves. Throws an `OverflowError` if the lifting
-exceeds `Int64`.
+If `max_volume` is set to an integer, traversal aborts early and returns `nothing` as soon
+as the accumulated mixed volume exceeds `max_volume`.
 
-With `threads = true` the cells are computed in parallel on `Threads.nthreads()` threads.
-Then the order of the cells can differ between runs.
+Returns `(cells::Vector{MixedCell}, lifting::Vector{Vector{Int64}})`, or `nothing` if no
+valid refinement could be computed within `max_tries` attempts (for example due to ties,
+`Int64` lifting overflow, numerical singularity, or exceeding `max_volume`).
+
+With `threads = true` the cells are computed in parallel on `Threads.nthreads()` threads;
+passing a positive integer `threads = n` uses up to `n` tasks (`threads = 1` runs
+sequentially). When running in parallel, the order of the cells can differ between runs.
 """
 function fine_refinement(f::Vector{<:MP.AbstractPolynomialLike}, w, args...; kwargs...)
     fine_refinement(support(f), w, args...; kwargs...)
@@ -2651,15 +2835,25 @@ function fine_refinement(
     support::Vector{<:Matrix},
     w::Vector{<:Vector},
     lifting_sampler::F = uniform_lifting_sampler;
+    show_progress = false,
     max_tries = 10,
-    threads::Bool = false,
+    threads::Union{Bool,Integer} = false,
     rng::Random.AbstractRNG = Random.default_rng(),
     balance::Bool = false,
+    max_volume::Union{Nothing,Integer} = nothing,
 ) where {F}
+    _use_threads(threads) # validate `threads` up front
     S = convert(Vector{Matrix{Int32}}, support)
+    n = length(S)
+    n == size(S[1], 1) ||
+        throw(ArgumentError("Number of supports and number of variables doesn't match."))
+    if max_volume !== nothing && max_volume < 0
+        return nothing
+    end
+    cap = (max_volume === nothing || max_volume > typemax(Int)) ? nothing : Int(max_volume)
+    p = show_progress ? ProgressMeter.ProgressUnknown(dt=0.25, desc="Refining mixed cells...") : nothing
     try
         W = convert(Vector{Vector{Int64}}, w)
-        n = length(S)
         D = zeros(Float64, n, n)
         b = zeros(Float64, n)
         r = Vector{Vector{Int64}}(undef, n)
@@ -2668,16 +2862,17 @@ function fine_refinement(
             for i = 1:n
                 r[i] = convert(Vector{Int64}, _sample_lifting(lifting_sampler, rng, size(S[i], 2), attempt))
             end
-            res = refine_traverse(S, W, r; threads = threads)
+            res, exceeded = refine_traverse(S, W, r; threads = threads, cap = cap, progress = p)
+            exceeded && return nothing
             res === nothing && continue
-            raw_cells, M = res
+            raw_cells, M, mv = res
             for i = 1:n
                 wᵢ = W[i]
                 rᵢ = r[i]
                 mᵢ = length(wᵢ)
                 rawᵢ = Vector{Int128}(undef, mᵢ)
                 @inbounds for k = 1:mᵢ
-                    rawᵢ[k] = M * Int128(wᵢ[k]) + Int128(rᵢ[k])
+                    rawᵢ[k] = (M ⊙ Int128(wᵢ[k])) ⊕ Int128(rᵢ[k])
                 end
                 raw_lifting[i] = rawᵢ
             end
@@ -2699,57 +2894,144 @@ function fine_refinement(
                 lᵢ = Vector{Int64}(undef, mᵢ)
                 @inbounds for k = 1:mᵢ
                     x = rawᵢ[k]
-                    abs(x) ≤ Int128(typemax(Int64)) || throw(OverflowError("Lifting exceeds Int64."))
+                    -Int128(typemax(Int64)) ≤ x ≤ Int128(typemax(Int64)) ||
+                        throw(OverflowError("Lifting exceeds Int64."))
                     lᵢ[k] = Int64(x)
                 end
                 lifting[i] = lᵢ
             end
+            p !== nothing && ProgressMeter.finish!(
+                p;
+                showvalues = ((:mixed_volume, mv),),
+            )
             return cells, lifting
         end
         return nothing
     catch e
-        if e isa InexactError || e isa OverflowError
-            throw(OverflowError("The fine refinement cannot be computed since an integer overflow occured."))
+        if e isa InexactError || e isa OverflowError || e isa LinearAlgebra.SingularException
+            return nothing
         else
             rethrow(e)
         end
     end
 end
 
-# r has a tie on a face of w
-struct RefinementTie <: Exception end
-
 mutable struct RefinementState
     cells::Vector{Tuple{Vector{NTuple{2,Int}},Int}}
     # smallest M such that M * w + r induces the cells
     M::Int128
+    volume::Int
 end
-RefinementState() = RefinementState(Tuple{Vector{NTuple{2,Int}},Int}[], one(Int128))
+RefinementState() = RefinementState(Tuple{Vector{NTuple{2,Int}},Int}[], one(Int128), 0)
 
 # Collects the cells of `target` reachable from the current cell of `start`.
-function collect_refined!(state::RefinementState, target, start, τ_r)
+# Sets `volume_exceeded` or `tie_found` (and `work.failed[] = true` if parallel) to stop early.
+function collect_refined!(
+    state::RefinementState,
+    target,
+    start,
+    τ_r::Vector{Int64},
+    cap::Union{Nothing,Int},
+    work::Union{Nothing,SharedWork},
+    total_vol::Union{Nothing,Threads.Atomic{Int}},
+    volume_exceeded::Union{Ref{Bool},Threads.Atomic{Bool}},
+    tie_found::Union{Ref{Bool},Threads.Atomic{Bool}},
+    p::Union{Nothing,ProgressMeter.ProgressUnknown},
+)
     carry_over!(target, start)
-    while !next_cell!(target)
+    while (work === nothing || !work.failed[]) && !next_cell!(target)
         t = mixed_cell(target)
+        vol = Int(t.volume)
+        if cap !== nothing
+            if total_vol === nothing
+                new_vol, ov = Base.Checked.add_with_overflow(state.volume, vol)
+                if ov || new_vol > cap
+                    volume_exceeded[] = true
+                    return state
+                end
+                state.volume = new_vol
+            else
+                if _add_volume_exceeds!(total_vol, vol, cap)
+                    volume_exceeded[] = true
+                    work !== nothing && (work.failed[] = true)
+                    return state
+                end
+                state.volume = Base.checked_add(state.volume, vol)
+            end
+        else
+            state.volume = Base.checked_add(state.volume, vol)
+        end
         for I in t.indexing
             is_valid_inquality(t, I) || continue
             dot_w = Int128(t.dot[I.cayley_index]) # ≥ 0
             dot_r = inequality_dot(t, I, τ_r)
             if iszero(dot_w)
                 # dot_r > 0 since the cell is a cell of the refinement
-                iszero(dot_r) && throw(RefinementTie())
+                if iszero(dot_r)
+                    tie_found[] = true
+                    work !== nothing && (work.failed[] = true)
+                    return state
+                end
             elseif dot_r < 0
-                state.M = max(state.M, fld(-dot_r, dot_w) + 1)
+                state.M = max(state.M, Base.checked_add(fld(Base.checked_neg(dot_r), dot_w), one(Int128)))
             end
         end
-        push!(state.cells, (copy(t.indices), Int(t.volume)))
+        push!(state.cells, (copy(t.indices), vol))
+        if p !== nothing
+            ProgressMeter.update!(p, length(state.cells); showvalues = ((:mixed_volume, state.volume),))
+        end
     end
     state
 end
 
-# Traverses the cells of `w` refined by `r`. Returns the indices and volumes of the cells
-# and the smallest M such that M * w + r induces them, or nothing if r has a tie.
-function refine_traverse(S, w, r::Vector{Vector{Int64}}; threads::Bool = false)
+function _refine_traverse_parallel(S, w, ord, τ_r::Vector{Int64}, ntasks::Int, cap::Union{Nothing,Int})
+    work = SharedWork()
+    total_vol = cap === nothing ? nothing : Threads.Atomic{Int}(0)
+    volume_exceeded = Threads.Atomic{Bool}(false)
+    tie_found = Threads.Atomic{Bool}(false)
+    init = () -> begin
+        start, target = iterator_traversers(S, w, ord)
+        start, (target, RefinementState())
+    end
+    states = parallel_traverse(init, last, ntasks, RefinementState; work = work) do (target, state), T
+        collect_refined!(state, target, T, τ_r, cap, work, total_vol, volume_exceeded, tie_found, nothing)
+    end
+    volume_exceeded[] && return nothing, true
+    tie_found[] && return nothing, false
+    out = Tuple{Vector{NTuple{2,Int}},Int}[]
+    M_max = one(Int128)
+    mv = 0
+    for s in states
+        append!(out, s.cells)
+        s.M > M_max && (M_max = s.M)
+        mv = Base.checked_add(mv, s.volume)
+    end
+    return (out, M_max, mv), false
+end
+
+function _refine_traverse_serial(S, w, ord, τ_r::Vector{Int64}, cap::Union{Nothing,Int}, p::Union{Nothing,ProgressMeter.ProgressUnknown})
+    start, target = iterator_traversers(S, w, ord)
+    state = RefinementState()
+    volume_exceeded = Ref(false)
+    tie_found = Ref(false)
+    while !volume_exceeded[] && !tie_found[] && !next_cell!(start)
+        collect_refined!(state, target, start, τ_r, cap, nothing, nothing, volume_exceeded, tie_found, p)
+    end
+    volume_exceeded[] && return nothing, true
+    tie_found[] && return nothing, false
+    return (state.cells, state.M, state.volume), false
+end
+
+# Traverses the cells of `w` refined by `r`. Returns `((cells, M, volume), false)` on success,
+# `(nothing, true)` if `cap` was exceeded, or `(nothing, false)` if `r` has a tie.
+function refine_traverse(
+    S,
+    w,
+    r::Vector{Vector{Int64}};
+    threads::Union{Bool,Integer} = false,
+    cap::Union{Nothing,Int} = nothing,
+    progress::Union{Nothing,ProgressMeter.ProgressUnknown} = nothing,
+)
     τ_r = Vector{Int64}(undef, sum(length, r; init = 0))
     k = 0
     @inbounds for rᵢ in r, x in rᵢ
@@ -2757,34 +3039,10 @@ function refine_traverse(S, w, r::Vector{Vector{Int64}}; threads::Bool = false)
         τ_r[k] = Int64(-Int128(x))
     end
     ord = RefinedTarget(τ_r)
-    try
-        if threads
-            init = () -> begin
-                # local: otherwise this assigns the variables of the else branch,
-                # shared by all tasks
-                local start, target = iterator_traversers(S, w, ord)
-                start, (target, RefinementState())
-            end
-            states = parallel_traverse(init, last, Threads.nthreads(), RefinementState) do (target, state), T
-                collect_refined!(state, target, T, τ_r)
-            end
-            out = Tuple{Vector{NTuple{2,Int}},Int}[]
-            M_max = one(Int128)
-            for s in states
-                append!(out, s.cells)
-                s.M > M_max && (M_max = s.M)
-            end
-            out, M_max
-        else
-            start, target = iterator_traversers(S, w, ord)
-            state = RefinementState()
-            while !next_cell!(start)
-                collect_refined!(state, target, start, τ_r)
-            end
-            state.cells, state.M
-        end
-    catch e
-        e isa RefinementTie ? nothing : rethrow()
+    if _use_threads(threads)
+        return _refine_traverse_parallel(S, w, ord, τ_r, _ntasks(threads), cap)
+    else
+        return _refine_traverse_serial(S, w, ord, τ_r, cap, progress)
     end
 end
 
