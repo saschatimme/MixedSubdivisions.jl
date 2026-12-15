@@ -40,7 +40,7 @@ Alternatively we could also give directly the supports to `mixed_volume`.
 A = support([f, g])
 ```
 ```
-2-element Array{Array{Int32,2},1}:
+2-element Vector{Matrix{Int64}}:
  [1 0 1 0; 1 2 0 0]
  [2 1 0 0; 0 1 1 0]
 ```
@@ -149,7 +149,7 @@ cells
 lift
 ```
 ```
-2-element Array{Array{Int32,1},1}:
+2-element Vector{Vector{Int64}}:
  [-1017, -1885, -449, -1914]
  [2008, 1735, 538, -1517]
 ```

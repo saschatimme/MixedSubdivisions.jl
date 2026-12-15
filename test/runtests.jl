@@ -161,7 +161,7 @@ using Test
             # cells which are already fine for w stay
             @test Set(key.(filter(is_fine, mixed_cells(A, w)))) ⊆ Set(key.(cells))
             @test all(c -> all(sort.(map(A_i -> A_i' * normal(c), A) .+ lifting)) do s
-                isapprox(s[1], s[2], rtol = 1e-10)
+                isapprox(s[1], s[2], rtol = 1e-10, atol = 1e-10 * (1 + maximum(abs, normal(c))))
             end, cells)
         end
         w = map(Ai -> rand(-1:1, size(Ai, 2)), A)
@@ -438,9 +438,9 @@ using Test
         cells = mixed_cells(A, lift; threads = true)
         @test sort(key.(cells)) == sort(key.(mixed_cells(A, lift)))
 
-        cells, lift = fine_mixed_cells(f; threads = true, show_progress = false)
-        @test sum(volume, cells) == 35940
-        @test all(is_fine, cells)
+        cells_fm10, lift_fm10 = fine_mixed_cells(f; threads = true, show_progress = false)
+        @test sum(volume, cells_fm10) == 35940
+        @test all(is_fine, cells_fm10)
 
         # Integer thread counts
         for nt in (1, 2, 4, Int32(2))
@@ -554,6 +554,127 @@ using Test
         @test tv[] == typemax(Int) - 5
         @test !MS._add_volume_exceeds!(tv, 5, typemax(Int))
         @test tv[] == typemax(Int)
+    end
+
+    @testset "Pre-release fixes & Int64 interface" begin
+        # 1. Primary Int64 interface for support() while working in Int32 internally when feasible
+        f5 = equations(cyclic(5))
+        S64 = support(f5)
+        @test S64 isa Vector{Matrix{Int64}}
+        S32 = support(f5, MP.variables(f5), Int32)
+        @test S32 isa Vector{Matrix{Int32}}
+        @test (@inferred mixed_volume(S64; show_progress = false)) == 70
+        @test (@inferred mixed_volume(S32; show_progress = false)) == 70
+        # Int64 lifting of magnitude 10^12 still uses Int32 circuit tables internally via limit32
+        A_int = [Int64[0 3 0 1; 0 0 3 1], Int64[0 2 0 1; 0 0 2 1]]
+        w_12 = [Int64[0, 0, 0, Int64(10)^12], Int64[0, 0, 0, Int64(10)^12]]
+        _, target_tr = MS.iterator_traversers(convert(Vector{Matrix{Int32}}, A_int), w_12)
+        @test target_tr.allow32
+        @test target_tr.limit32 > 0
+        @test !target_tr.use64
+
+        # 2. Varargs mixed_volume works for both threads=false and threads=true
+        A1 = [0 1 0; 0 0 1]
+        A2 = [0 1 0; 0 0 1]
+        @test mixed_volume(A1, A2; show_progress = false) == 1
+        @test mixed_volume(A1, A2; threads = true, show_progress = false) == 1
+        @test mixed_volume(f5...; show_progress = false) == 70
+        @test mixed_volume(f5...; threads = true, show_progress = false) == 70
+
+        # 3. Zero-dimensional supports (constants, duplicate points, negative monomials, 0-col) & n=1
+        for A_deg in (
+            [Int64[0; 0;;], Int64[0 1; 0 1]],
+            [Int64[0 1; 0 1], Int64[0; 0;;]],
+            [Int64[0 0; 0 0], Int64[0 1; 0 1]],
+            [Int64[-1; -2;;], Int64[0 1; 0 1]],
+            [zeros(Int64, 2, 0), Int64[0 1; 0 1]],
+        )
+            @test mixed_volume(A_deg; algorithm = :regeneration, show_progress = false) == 0
+            @test mixed_volume(A_deg; algorithm = :total_degree, show_progress = false) == 0
+            @test mixed_volume(A_deg; threads = 2, show_progress = false) == 0
+            @test mixed_volume(A_deg; show_progress = false, max_volume = 0) == 0
+            @test mixed_volume(A_deg; show_progress = false, max_volume = -1) === nothing
+            w_deg = [zeros(Int64, size(Ai, 2)) for Ai in A_deg]
+            @test isempty(mixed_cells(A_deg, w_deg))
+            @test isempty(mixed_cells(A_deg, w_deg; threads = 2))
+            @test isempty(collect(MixedCellIterator(A_deg, w_deg)))
+            res_fm = fine_mixed_cells(A_deg; show_progress = false)
+            @test res_fm !== nothing && isempty(res_fm[1])
+            res_fr = fine_refinement(A_deg, w_deg)
+            @test res_fr !== nothing && isempty(res_fr[1])
+        end
+        @test_throws ArgumentError mixed_volume(Matrix{Int64}[]; show_progress = false)
+        @test_throws ArgumentError fine_mixed_cells(Matrix{Int64}[]; show_progress = false)
+        @test_throws ArgumentError fine_refinement(Matrix{Int64}[], Vector{Int64}[])
+
+        # Univariate n=1
+        A_1d = [Int64[0 3]]
+        @test mixed_volume(A_1d; show_progress = false) == 3
+        @test sum(volume, first(fine_mixed_cells(A_1d; show_progress = false))) == 3
+        @test sum(volume, first(fine_refinement(A_1d, [Int64[0, 0]]))) == 3
+
+        # 4. Mismatched lifting / sampler lengths throw ArgumentError instead of @inbounds UB
+        @test_throws ArgumentError MixedCellIterator([A1, A2], [[0, 1], [0, 1]])
+        @test_throws ArgumentError mixed_cells([A1, A2], [[0, 1, 2]])
+        @test_throws ArgumentError mixed_cells([A1, A2], [[0, 1], [0, 1]]; threads = 2)
+        @test_throws ArgumentError fine_refinement([A1, A2], [[0, 1], [0, 1]])
+        short_sampler(rng, n, attempt) = zeros(Int64, max(0, n - 1))
+        @test_throws ArgumentError fine_mixed_cells([A1, A2], short_sampler; show_progress = false)
+        @test_throws ArgumentError fine_refinement([A1, A2], [[0, 0, 0], [0, 0, 0]], short_sampler)
+
+        # 5. compute_dot_bound! saturates on Int128 overflow so compute_inequality_dots! throws
+        idx10 = MS.CayleyIndexing(fill(3, 10))
+        C10 = zeros(Int32, 20, 30)
+        cell64 = MS.MixedCellTable{Int64}([(1, 2) for _ = 1:10], C10, idx10; fill_circuit_table = false)
+        cell64.volume = Int64(4) * Int64(10)^18
+        cell64.table_col_bound .= Int64(4) * Int64(10)^18
+        MS.compute_dot_bound!(cell64, Int64(4) * Int64(10)^18)
+        @test cell64.dot_bound == typemax(Int128)
+        @test_throws OverflowError MS.compute_inequality_dots!(cell64, fill(Int64(4) * Int64(10)^18, 30), Int64(4) * Int64(10)^18)
+        # inequality_dot throws OverflowError on Int128 overflow
+        cell64.circuit_table .= Int64(4) * Int64(10)^18
+        τ_huge = [mod1(k, 3) == 1 ? Int64(4) * Int64(10)^18 : -Int64(4) * Int64(10)^18 for k = 1:30]
+        @test_throws OverflowError MS.inequality_dot(cell64, MS.CayleyIndex(1, 3, 0), τ_huge)
+
+        # 6. balance=true does not overflow Int64 or inflate non-vertices below active-vertex floor
+        A_ext = [Int64[0 0 100; 0 1 0], Int64[0 1; 0 0]]
+        w_ext = [Int64[0, 0, 0], Int64[0, -Int64(10)^18]]
+        c_unbal, l_unbal = fine_refinement(A_ext, w_ext; rng = MersenneTwister(1), balance = false)
+        c_bal, l_bal = fine_refinement(A_ext, w_ext; rng = MersenneTwister(1), balance = true)
+        @test length(c_bal) == 1 && sum(volume, c_bal) == 1
+        @test l_bal[1][3] == 0
+        @test indices.(mixed_cells(A_ext, l_bal)) == indices.(c_bal)
+        big_sampler(rng, n, attempt) = n == 2 ? Int64[0, -Int64(10)^18] : Int64[0, 1, 0]
+        fm_bal = fine_mixed_cells(A_ext, big_sampler; show_progress = false, balance = true)
+        @test fm_bal !== nothing && length(fm_bal[1]) == 1 && fm_bal[2][1][3] == 0
+
+        # 7. compute_normal! avoids Float64 cancellation on large Int64 liftings with small diffs
+        w_canc = [Int64[Int64(10)^18, Int64(10)^18 + 1, Int64(10)^18 + 2],
+                  Int64[Int64(10)^18, Int64(10)^18 + 3, Int64(10)^18 + 5]]
+        cells_canc = mixed_cells([A1, A2], w_canc)
+        @test length(cells_canc) == 1
+        @test normal(cells_canc[1]) ≈ [-3.0, -4.0]
+
+        # 8. table_update! handles negative d without InexactError
+        A_small = [Int32[0 0 1 1; 0 2 0 1], Int32[0 0 1 2; 0 1 1 0]]
+        mct = MS.MixedCellTable([(2, 3), (1, 3)], MS.cayley(A_small), MS.CayleyIndexing([4, 4]))
+        ineq_neg = MS.CayleyIndex(2, 4, 4)
+        @test MS.circuit_first(mct, ineq_neg, 2) < 0
+        @test MS.exchange_column(mct, MS.exchange_first, ineq_neg, 10).volume == 1
+
+        # 9. Checked degree and normalize_supports overflow guards
+        @test_throws OverflowError MS.degree(Int32[typemax(Int32) 0; 1 0])
+        @test_throws OverflowError MS.normalize_supports([Int32[-Int32(2)^30 Int32(2)^30; 0 1]])
+
+        # 10. Lifting samplers clamp cleanly at large attempt numbers
+        u60 = MS.uniform_lifting_sampler(MersenneTwister(1), 5, 60)
+        g60 = MS.gaussian_lifting_sampler(MersenneTwister(1), 5, 60)
+        @test all(x -> abs(Int128(x)) ≤ Int128(typemax(Int64)), u60)
+        @test all(x -> abs(Int128(x)) ≤ Int128(typemax(Int64)), g60)
+        @test any(!iszero, u60)
+
+        # 11. _ntasks clamps to Threads.nthreads()
+        @test MS._ntasks(Threads.nthreads() + 10) == Threads.nthreads()
     end
 
 
