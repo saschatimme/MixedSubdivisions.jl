@@ -1879,12 +1879,29 @@ end
 function _mixed_volume_serial(
     T::AbstractTraverser,
     show_progress::Bool,
-    max_volume::Union{Nothing,Integer},
-)
-    if max_volume !== nothing && max_volume < 0
+    ::Nothing,
+)::Int
+    mv = 0
+    complete = next_cell!(T)
+    p = show_progress ? ProgressMeter.ProgressUnknown(desc="Mixed volume: ") : nothing
+    while !complete
+        vol = Int(mixed_cell(T).volume)
+        mv = Base.checked_add(mv, vol)
+        p !== nothing && ProgressMeter.update!(p, mv)
+        complete = next_cell!(T)
+    end
+    p !== nothing && ProgressMeter.finish!(p)
+    mv
+end
+function _mixed_volume_serial(
+    T::AbstractTraverser,
+    show_progress::Bool,
+    max_volume::Integer,
+)::Union{Nothing,Int}
+    if max_volume < 0
         return nothing
     end
-    cap = (max_volume === nothing || max_volume > typemax(Int)) ? nothing : Int(max_volume)
+    cap = max_volume > typemax(Int) ? nothing : Int(max_volume)
     mv = 0
     complete = next_cell!(T)
     p = show_progress ? ProgressMeter.ProgressUnknown(desc="Mixed volume: ") : nothing
@@ -1904,6 +1921,59 @@ function _mixed_volume_serial(
     end
     p !== nothing && ProgressMeter.finish!(p)
     mv
+end
+
+function _mixed_volume_dispatch(
+    As::Vector{<:Matrix},
+    algorithm,
+    show_progress::Bool,
+    threads::Union{Bool,Integer},
+    ::Nothing,
+)::Int
+    try
+        if _use_threads(threads)
+            return parallel_mixed_volume(
+                As;
+                algorithm = algorithm,
+                ntasks = _ntasks(threads),
+                max_volume = nothing,
+            )::Int
+        end
+        T = traverser(As; algorithm = algorithm)
+        return _mixed_volume_serial(T, show_progress, nothing)
+    catch e
+        if e isa InexactError || e isa OverflowError
+            throw(OverflowError("Mixed volume cannot be computed since an integer overflow occurred."))
+        else
+            rethrow(e)
+        end
+    end
+end
+function _mixed_volume_dispatch(
+    As::Vector{<:Matrix},
+    algorithm,
+    show_progress::Bool,
+    threads::Union{Bool,Integer},
+    max_volume::Integer,
+)::Union{Nothing,Int}
+    try
+        if _use_threads(threads)
+            return parallel_mixed_volume(
+                As;
+                algorithm = algorithm,
+                ntasks = _ntasks(threads),
+                max_volume = max_volume,
+            )
+        end
+        T = traverser(As; algorithm = algorithm)
+        return _mixed_volume_serial(T, show_progress, max_volume)
+    catch e
+        if e isa InexactError || e isa OverflowError
+            throw(OverflowError("Mixed volume cannot be computed since an integer overflow occurred."))
+        else
+            rethrow(e)
+        end
+    end
 end
 
 """
@@ -1929,31 +1999,27 @@ Returns the mixed volume as an `Int`. If `max_volume` is set to an integer, trav
 early and returns `nothing` as soon as the accumulated mixed volume exceeds `max_volume`.
 """
 function mixed_volume(
-    args...;
+    As::Vector{<:Matrix};
     show_progress = true,
+    algorithm = :regeneration,
     threads::Union{Bool,Integer} = false,
     max_volume::Union{Nothing,Integer} = nothing,
-    kwargs...,
 )
-    try
-        if _use_threads(threads)
-            return parallel_mixed_volume(
-                args...;
-                ntasks = _ntasks(threads),
-                max_volume = max_volume,
-                kwargs...,
-            )
-        end
-        T = traverser(args...; kwargs...)
-        return _mixed_volume_serial(T, Bool(show_progress), max_volume)
-    catch e
-        if e isa InexactError || e isa OverflowError
-            throw(OverflowError("Mixed volume cannot be computed since an integer overflow occurred."))
-        else
-            rethrow(e)
-        end
-    end
+    _mixed_volume_dispatch(As, algorithm, Bool(show_progress), threads, max_volume)
 end
+function mixed_volume(
+    F::Vector{<:MP.AbstractPolynomialLike};
+    show_progress = true,
+    algorithm = :regeneration,
+    threads::Union{Bool,Integer} = false,
+    max_volume::Union{Nothing,Integer} = nothing,
+)
+    _mixed_volume_dispatch(support(F), algorithm, Bool(show_progress), threads, max_volume)
+end
+mixed_volume(A₁::Matrix, A_rest::Matrix...; kwargs...) =
+    mixed_volume([A₁, A_rest...]; kwargs...)
+mixed_volume(f₁::MP.AbstractPolynomialLike, f_rest::MP.AbstractPolynomialLike...; kwargs...) =
+    mixed_volume([f₁, f_rest...]; kwargs...)
 
 #################
 # Multithreading #
@@ -2570,7 +2636,7 @@ function mixed_cells(
     support::Vector{<:Matrix},
     lifting::Vector{<:Vector};
     threads::Union{Bool,Integer} = false,
-)
+)::Vector{MixedCell}
     try
         if _use_threads(threads)
             return parallel_mixed_cells(support, lifting; ntasks = _ntasks(threads))
@@ -2621,7 +2687,7 @@ overflow/singularity occurred).
 function fine_mixed_cells(
     f::Vector{<:MP.AbstractPolynomialLike},
     lifting_sampler = uniform_lifting_sampler; kwargs...
-)
+)::Union{Nothing,Tuple{Vector{MixedCell},Vector{Vector{Int64}}}}
     fine_mixed_cells(support(f), lifting_sampler; kwargs...)
 end
 @inline function _sample_lifting(lifting_sampler::F, rng::Random.AbstractRNG, nterms::Int, attempt::Int) where {F}
@@ -2879,7 +2945,7 @@ function fine_mixed_cells(
     rng::Random.AbstractRNG = Random.default_rng(),
     balance::Bool = false,
     max_volume::Union{Nothing,Integer} = nothing,
-) where {F}
+)::Union{Nothing,Tuple{Vector{MixedCell},Vector{Vector{Int64}}}} where {F}
     use_threads = _use_threads(threads)
     ntasks = _ntasks(threads)
     _validate_supports(support)
@@ -2905,7 +2971,7 @@ function _fine_mixed_cells(
     rng::Random.AbstractRNG,
     balance::Bool,
     max_volume::Union{Nothing,Integer},
-) where {F}
+)::Union{Nothing,Tuple{Vector{MixedCell},Vector{Vector{Int64}}}} where {F}
     if max_volume !== nothing && max_volume < 0
         return nothing
     end
@@ -3026,7 +3092,12 @@ passing a positive integer `threads = n` uses up to `min(n, Threads.nthreads())`
 (`threads = 1` runs sequentially). When running in parallel, the order of the cells can
 differ between runs.
 """
-function fine_refinement(f::Vector{<:MP.AbstractPolynomialLike}, w, args...; kwargs...)
+function fine_refinement(
+    f::Vector{<:MP.AbstractPolynomialLike},
+    w,
+    args...;
+    kwargs...,
+)::Union{Nothing,Tuple{Vector{MixedCell},Vector{Vector{Int64}}}}
     fine_refinement(support(f), w, args...; kwargs...)
 end
 function fine_refinement(
@@ -3039,7 +3110,7 @@ function fine_refinement(
     rng::Random.AbstractRNG = Random.default_rng(),
     balance::Bool = false,
     max_volume::Union{Nothing,Integer} = nothing,
-) where {F}
+)::Union{Nothing,Tuple{Vector{MixedCell},Vector{Vector{Int64}}}} where {F}
     use_threads = _use_threads(threads)
     ntasks = _ntasks(threads)
     _validate_supports(support)
@@ -3068,7 +3139,7 @@ function _fine_refinement(
     rng::Random.AbstractRNG,
     balance::Bool,
     max_volume::Union{Nothing,Integer},
-) where {F}
+)::Union{Nothing,Tuple{Vector{MixedCell},Vector{Vector{Int64}}}} where {F}
     if max_volume !== nothing && max_volume < 0
         return nothing
     end

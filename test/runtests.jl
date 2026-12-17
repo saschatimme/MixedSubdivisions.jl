@@ -583,10 +583,10 @@ using Test
 
         # 3. Zero-dimensional supports (constants, duplicate points, negative monomials, 0-col) & n=1
         for A_deg in (
-            [Int64[0; 0;;], Int64[0 1; 0 1]],
-            [Int64[0 1; 0 1], Int64[0; 0;;]],
+            [reshape(Int64[0, 0], 2, 1), Int64[0 1; 0 1]],
+            [Int64[0 1; 0 1], reshape(Int64[0, 0], 2, 1)],
             [Int64[0 0; 0 0], Int64[0 1; 0 1]],
-            [Int64[-1; -2;;], Int64[0 1; 0 1]],
+            [reshape(Int64[-1, -2], 2, 1), Int64[0 1; 0 1]],
             [zeros(Int64, 2, 0), Int64[0 1; 0 1]],
         )
             @test mixed_volume(A_deg; algorithm = :regeneration, show_progress = false) == 0
@@ -642,8 +642,11 @@ using Test
         c_unbal, l_unbal = fine_refinement(A_ext, w_ext; rng = MersenneTwister(1), balance = false)
         c_bal, l_bal = fine_refinement(A_ext, w_ext; rng = MersenneTwister(1), balance = true)
         @test length(c_bal) == 1 && sum(volume, c_bal) == 1
-        @test l_bal[1][3] == 0
+        @test l_bal[1][3] == min(l_unbal[1][3], min(Int64(0), l_bal[1][1], l_bal[1][2]))
         @test indices.(mixed_cells(A_ext, l_bal)) == indices.(c_bal)
+        det_sampler(rng, n, attempt) = n == 2 ? Int64[0, 0] : Int64[0, 1, 1000]
+        c_det, l_det = fine_refinement(A_ext, w_ext, det_sampler; balance = true)
+        @test length(c_det) == 1 && l_det[1][3] == 0
         big_sampler(rng, n, attempt) = n == 2 ? Int64[0, -Int64(10)^18] : Int64[0, 1, 0]
         fm_bal = fine_mixed_cells(A_ext, big_sampler; show_progress = false, balance = true)
         @test fm_bal !== nothing && length(fm_bal[1]) == 1 && fm_bal[2][1][3] == 0
