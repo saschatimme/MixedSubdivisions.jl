@@ -1908,13 +1908,16 @@ end
 
 """
     mixed_volume(F::Vector{<:MP.AbstractPolynomialLike}; show_progress=true, algorithm=:regeneration, threads=false, max_volume=nothing)
+    mixed_volume(f₁, f₂, ...; show_progress=true, algorithm=:regeneration, threads=false, max_volume=nothing)
     mixed_volume(𝑨::Vector{<:Matrix}; show_progress=true, algorithm=:regeneration, threads=false, max_volume=nothing)
+    mixed_volume(A₁, A₂, ...; show_progress=true, algorithm=:regeneration, threads=false, max_volume=nothing)
 
-Compute the mixed volume of the given polynomial system `F` resp. represented
-by the support `𝑨`.
-There are two possible values for `algorithm`:
-* `:total_degree`: Use the total degree homotopy algorithm described in Section 7.1
-* `:regeneration`: Use the tropical regeneration algorithm described in Section 7.2
+Compute the mixed volume of the given polynomial system `F` (or `f₁, f₂, ...`) or support
+matrices `𝑨` (or `A₁, A₂, ...`).
+There are two possible values for `algorithm` (referring to Jensen,
+[arXiv:1601.02818](https://arxiv.org/abs/1601.02818)):
+* `:total_degree`: Use the total degree homotopy algorithm described in Section 7.1.
+* `:regeneration`: Use the tropical regeneration algorithm described in Section 7.2.
 
 With `threads = true` the mixed cells are computed in parallel on `Threads.nthreads()`
 threads; passing a positive integer `threads = n` uses up to `min(n, Threads.nthreads())`
@@ -1922,8 +1925,8 @@ tasks (`threads = 1` runs sequentially). Parallel traversal is only supported fo
 `algorithm = :regeneration` and shows no progress. It pays off for problems which take more
 than a few milliseconds.
 
-If `max_volume` is set to an integer, traversal aborts early and returns `nothing` as soon
-as the accumulated mixed volume exceeds `max_volume`.
+Returns the mixed volume as an `Int`. If `max_volume` is set to an integer, traversal aborts
+early and returns `nothing` as soon as the accumulated mixed volume exceeds `max_volume`.
 """
 function mixed_volume(
     args...;
@@ -2200,7 +2203,7 @@ Data structure representing a (fine) mixed cell.
 ## Fields
 * `indices::Vector{NTuple{2, Int}}`: The columns of the support creating the mixed cell.
 * `normal::Vector{Float64}`: The inner normal vector of the lifted mixed cell.
-* `β::Vector{Float64}`: The vector ``(\\min_{a \\in A_i} (⟨a,γ⟩ + w_i(a)))_i`` where ``γ`` is `normal` and ``w`` is the lifting.
+* `β::Vector{Float64}`: The vector ``(\\min_{a \\in A_i} (\\langle a, \\gamma \\rangle + w_i(a)))_i`` where ``\\gamma`` is `normal` and ``w`` is the lifting.
 * `is_fine::Bool`: Whether the cell is fine (only its ``2n`` columns lie on the lower-hull face).
 * `volume::Int`: The volume of the mixed cell.
 """
@@ -2264,12 +2267,18 @@ is_fine(cell::MixedCell) = cell.is_fine
 @deprecate(is_fully_mixed_cell(cell::MixedCell, support, lifting), is_fine(cell))
 
 """
-    MixedCellIterator(support::Vector{<:Matrix}, lifting::Vector{<:Vector{<:Integer}})
+    MixedCellIterator(support::Vector{<:Matrix}, lifting::Vector{<:Vector{<:Integer}}; algorithm=:regeneration)
 
 Returns an iterator over all (fine) mixed cells of the given `support` induced
 by the given `lifting`. If the lifting is not sufficiently generic the mixed cells
 induced by a slightly perturbed lifting are computed.
+The `algorithm` keyword selects the start-system traversal (`:regeneration` by default, or
+`:total_degree`).
 The iterator returns in each iteration a new [`MixedCell`](@ref).
+Support coordinates must fit in `Int32` and lifting values in `Int64` (excluding
+`typemin(Int64)`); internally, exact integer arithmetic widens automatically from
+`Int32`/`Int64` to `Int64`/`Int128` as needed and throws `InexactError` or `OverflowError`
+if those bounds are exceeded.
 Alternatively you can also use [`mixed_cells`](@ref) to compute all mixed cells.
 """
 mutable struct MixedCellIterator{T<:AbstractTraverser}
@@ -2548,6 +2557,10 @@ Compute all (fine) mixed cells of the given `support` induced
 by the given `lifting`. If the lifting is not sufficiently generic the mixed cells
 induced by a slightly perturbed lifting are computed.
 The mixed cells are stored as a [`MixedCell`](@ref).
+Support coordinates must fit in `Int32` and lifting values in `Int64` (excluding
+`typemin(Int64)`); internally, exact integer arithmetic widens automatically from
+`Int32`/`Int64` to `Int64`/`Int128` as needed, throwing an `OverflowError` if exact
+arithmetic or input conversion overflows.
 
 With `threads = true` the mixed cells are computed in parallel on `Threads.nthreads()`
 threads; passing a positive integer `threads = n` uses up to `min(n, Threads.nthreads())` tasks
@@ -2597,7 +2610,8 @@ With `threads = true` the mixed cells are computed in parallel on `Threads.nthre
 threads; passing a positive integer `threads = n` uses up to `min(n, Threads.nthreads())` tasks
 (`threads = 1` runs sequentially). See [`mixed_cells`](@ref).
 With `balance = true`, non-vertex support columns are lowered to the smallest integer height
-preserving each cell's minimum active-vertex gap.
+preserving each cell's minimum active-vertex gap (clamped to the active-vertex floor within
+`Int64`).
 If `max_volume` is set to an integer, traversal aborts early and returns `nothing` as soon
 as the accumulated mixed volume exceeds `max_volume`.
 Returns `(cells::Vector{MixedCell}, lifting::Vector{Vector{Int64}})`, or `nothing` if no
@@ -2997,7 +3011,8 @@ lifting induces exactly the computed cells. Every cell of `w` which is already f
 cell of the refinement; only where `w` has ties the cells are refined.
 
 With `balance = true`, any support column that never appears as a vertex of the refined mixed
-cells is lowered to the smallest integer height preserving each cell's minimum active-vertex gap.
+cells is lowered to the smallest integer height preserving each cell's minimum active-vertex
+gap (clamped to the active-vertex floor within `Int64`).
 
 If `max_volume` is set to an integer, traversal aborts early and returns `nothing` as soon
 as the accumulated mixed volume exceeds `max_volume`.

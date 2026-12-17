@@ -2,8 +2,7 @@
 
 | **Documentation** | **Build Status** |
 |:-----------------:|:----------------:|
-| [![][docs-stable-img]][docs-stable-url] | ![Run tests](https://github.com/saschatimme/MixedSubdivisions.jl/workflows/Run%20tests/badge.svg) |
-| [![][docs-latest-img]][docs-latest-url] | [![Codecov branch][codecov-img]][codecov-url] |
+| [![Stable][docs-stable-img]][docs-stable-url] [![Dev][docs-dev-img]][docs-dev-url] | [![Run tests][ci-img]][ci-url] |
 
 
 A Julia package for computing a (fine) mixed subdivision and the [mixed volume](https://en.wikipedia.org/wiki/Mixed_volume) of lattice polytopes.
@@ -26,9 +25,9 @@ pkg> add MixedSubdivisions
 
 
 [docs-stable-img]: https://img.shields.io/badge/docs-stable-blue.svg
-[docs-latest-img]: https://img.shields.io/badge/docs-latest-blue.svg
 [docs-stable-url]: https://saschatimme.github.io/MixedSubdivisions.jl/stable
-[docs-latest-url]: https://saschatimme.github.io/MixedSubdivisions.jl/latest
+[docs-dev-img]: https://img.shields.io/badge/docs-dev-blue.svg
+[docs-dev-url]: https://saschatimme.github.io/MixedSubdivisions.jl/dev
 
-[codecov-img]: https://codecov.io/gh/saschatimme/MixedSubdivisions.jl/branch/master/graph/badge.svg
-[codecov-url]: https://codecov.io/gh/saschatimme/MixedSubdivisions.jl
+[ci-img]: https://github.com/saschatimme/MixedSubdivisions.jl/actions/workflows/run_tests.yml/badge.svg
+[ci-url]: https://github.com/saschatimme/MixedSubdivisions.jl/actions/workflows/run_tests.yml
